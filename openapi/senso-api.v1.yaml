@@ -1,27 +1,34 @@
 openapi: 3.1.0
 info:
   title: SensoBazaar API
-  version: 1.0.0
+  version: 1.1.0
   description: >
     MVP REST API. Contract-first: backend controllers and frontend client are
     generated from this file (ADR-0001 §9). Errors are RFC 9457 Problem Details.
-    Sprint 1 scope: auth stubs, users/me, debug telemetry endpoint (removed in S3).
+    Use the same origin for the SPA and API. Bearer tokens are sent in the Authorization header.
 servers:
   - url: /api/v1
     description: Same-origin behind nginx; dev via Vite proxy
 
 tags:
   - name: auth
-    description: Public endpoints (register/login/refresh)
+    description: Session management
   - name: users
     description: Current user profile
-  - name: debug
-    description: Sprint-1 demo endpoints, profile-gated on the server
+  - name: gateways
+  - name: devices
+  - name: telemetry
+  - name: alerts
+  - name: realtime
+
+security:
+  - bearerAuth: []
 
 paths:
   /auth/register:
     post:
       tags: [auth]
+      security: []
       operationId: register
       summary: Create a user account
       requestBody:
@@ -43,6 +50,7 @@ paths:
   /auth/login:
     post:
       tags: [auth]
+      security: []
       operationId: login
       summary: Exchange credentials for an access JWT; refresh token set via HttpOnly cookie
       requestBody:
@@ -85,42 +93,524 @@ paths:
         default:
           $ref: '#/components/responses/Problem'
 
-  /debug/devices/{gatewayId}/{deviceId}/latest:
-    get:
-      tags: [debug]
-      operationId: getDebugLatestMeasurements
-      summary: >
-        TEMPORARY (Sprint 1 demo, removed in S3). Latest stored measurement per metric.
-        Served only under the local profile; deviceId here is the raw gateway-side id.
+  /auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refresh
+      summary: Rotate the refresh_token cookie and issue a new access token
       security:
-        - bearerAuth: []
-      parameters:
-        - name: gatewayId
-          in: path
-          required: true
-          schema:
-            type: string
-            pattern: '^[a-z0-9-]{3,64}$'
-        - name: deviceId
-          in: path
-          required: true
-          schema:
-            type: string
-            pattern: '^[a-z0-9-]{1,64}$'
+        - refreshCookie: []
       responses:
         '200':
-          description: Latest values, one per metric
+          description: Session renewed. Reuse of a rotated token revokes the family.
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoginResponse'}
+        '401':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Revoke the current refresh session and expire its cookie
+      description: Send the Bearer token and the refresh_token cookie. An absent cookie is ignored.
+      responses:
+        '204':
+          description: Logged out
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /gateways:
+    get:
+      tags: [gateways]
+      operationId: listGateways
+      summary: List gateways owned by the current user
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        '200':
+          description: Gateways in descending creation order
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GatewayPage'}
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags: [gateways]
+      operationId: createGateway
+      summary: Register a gateway and obtain MQTT credentials once
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: A key already used by this user returns 409 without disclosing credentials.
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResourceNameRequest'}
+      responses:
+        '201':
+          description: Gateway created
+          headers:
+            Location:
+              description: URL of the created gateway
+              schema: {type: string, format: uri-reference}
+            Cache-Control:
+              description: Prevent storage of the credential response
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GatewayRegistration'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /gateways/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      tags: [gateways]
+      operationId: getGateway
+      summary: Get an owned gateway by platform UUID
+      responses:
+        '200':
+          description: Gateway details
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GatewayDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+    patch:
+      tags: [gateways]
+      operationId: renameGateway
+      summary: Rename an owned gateway
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResourceNameRequest'}
+      responses:
+        '200':
+          description: Gateway details after the update
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GatewayDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /devices:
+    get:
+      tags: [devices]
+      operationId: listDevices
+      summary: List devices owned by the current user
+      parameters:
+        - name: gatewayId
+          in: query
+          schema: {type: string, format: uuid}
+        - name: status
+          in: query
+          schema: {$ref: '#/components/schemas/DeviceLifecycleStatus'}
+        - name: connectivity
+          in: query
+          schema: {$ref: '#/components/schemas/DeviceConnectivity'}
+        - name: type
+          in: query
+          schema: {type: string, pattern: '^[A-Z0-9_]{2,32}$'}
+        - name: q
+          in: query
+          description: Case-insensitive prefix of device name or external id
+          schema: {type: string, minLength: 1, maxLength: 128}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        '200':
+          description: Devices in descending creation order
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DevicePage'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /devices/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      tags: [devices]
+      operationId: getDevice
+      summary: Get an owned device by platform UUID
+      responses:
+        '200':
+          description: Device details
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+    patch:
+      tags: [devices]
+      operationId: renameDevice
+      summary: Rename an owned device
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResourceNameRequest'}
+      responses:
+        '200':
+          description: Device details after the update
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /devices/{id}:approve:
+    post:
+      tags: [devices]
+      operationId: approveDevice
+      summary: Approve a pending device
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Device details after the update
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /devices/{id}:reject:
+    post:
+      tags: [devices]
+      operationId: rejectDevice
+      summary: Reject a pending device
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Device details after the update
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /devices/{id}:disable:
+    post:
+      tags: [devices]
+      operationId: disableDevice
+      summary: Disable an active device
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Device details after the update
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /devices/{id}:enable:
+    post:
+      tags: [devices]
+      operationId: enableDevice
+      summary: Enable a disabled device
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Device details after the update
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /devices/{id}/latest:
+    get:
+      tags: [telemetry]
+      operationId: getLatestMeasurements
+      summary: Get the latest stored value of each metric of an owned device
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: One reading per metric, ordered by metric name. An empty array means no readings.
           content:
             application/json:
               schema:
                 type: array
                 items:
                   $ref: '#/components/schemas/MeasurementDto'
+        '404':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /devices/{id}/measurements:
+    get:
+      tags: [telemetry]
+      operationId: getMeasurements
+      summary: Get a time series for one metric of an owned device
+      description: >
+        The time range includes from and excludes to. Aggregates are selected by their UTC bucket start.
+        Raw requests longer than 6 hours or exceeding 10000 points automatically use a coarser resolution.
+        The maximum range is 6 days for 1m and 365 days for 1h.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: metric
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+        - name: resolution
+          in: query
+          schema:
+            type: string
+            pattern: '^(raw|1m|1h)$'
+            default: raw
+      responses:
+        '200':
+          description: Actual resolution and points in ascending time order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryHistoryDto'
+        '400':
+          $ref: '#/components/responses/Problem'
+        '404':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /stream:
+    get:
+      tags: [realtime]
+      operationId: stream
+      summary: Subscribe to owner notifications and optional live telemetry
+      description: >
+        Bearer-authenticated SSE. stream.ready carries connectionId, deviceIds and closesAt.
+        alert.created and alert.updated include alertId. device.updated and gateway.status
+        identify the changed resource. telemetry carries deviceId, ts and metrics.
+        Refresh at JWT expiration and reconnect. Reload snapshots because events are not replayed.
+      parameters:
+        - name: deviceIds
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            maxItems: 20
+            items: {type: string, format: uuid}
+      responses:
+        '200':
+          description: SSE with JSON data and heartbeat comments
+          content:
+            text/event-stream:
+              schema: {type: string, format: sse}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /alerts:
+    get:
+      tags: [alerts]
+      operationId: listAlerts
+      summary: List alerts by last occurrence, newest first
+      parameters:
+        - name: deviceId
+          in: query
+          schema: {type: string, format: uuid}
+        - name: gatewayId
+          in: query
+          schema: {type: string, format: uuid}
+        - name: severity
+          in: query
+          schema: {$ref: '#/components/schemas/AlertSeverityDto'}
+        - name: status
+          in: query
+          schema: {$ref: '#/components/schemas/AlertStatusDto'}
+        - name: source
+          in: query
+          schema: {$ref: '#/components/schemas/AlertSourceDto'}
+        - name: from
+          in: query
+          schema: {type: string, format: date-time}
+        - name: to
+          in: query
+          schema: {type: string, format: date-time}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        '200':
+          description: List alerts by last occurrence, newest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertPage'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /alerts/summary:
+    get:
+      tags: [alerts]
+      operationId: getAlertSummary
+      summary: Count alerts of the current user
+      responses:
+        '200':
+          description: Count alerts of the current user
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertSummaryDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /alerts/{id}:
+    get:
+      tags: [alerts]
+      operationId: getAlert
+      summary: Get an owned alert
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Get an owned alert
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /alerts/{id}/history:
+    get:
+      tags: [alerts]
+      operationId: getAlertHistory
+      summary: Get lifecycle transitions, oldest first
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Get lifecycle transitions, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertHistoryDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /alerts/{id}:acknowledge:
+    post:
+      tags: [alerts]
+      operationId: acknowledgeAlert
+      summary: Acknowledge an open alert
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Acknowledge an open alert
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertDto'}
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /alerts/{id}:resolve:
+    post:
+      tags: [alerts]
+      operationId: resolveAlert
+      summary: Resolve an alert
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Resolve an alert
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertDto'}
         default:
           $ref: '#/components/responses/Problem'
 
 components:
   securitySchemes:
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: refresh_token
     bearerAuth:
       type: http
       scheme: bearer
@@ -194,20 +684,226 @@ components:
           type: string
           format: date-time
 
+    ResourceNameRequest:
+      type: object
+      examples: [{name: Lab}]
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+
+    GatewayDto:
+      type: object
+      required: [id, externalId, name, state, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        externalId:
+          type: string
+          description: Gateway id and username for MQTT
+        name: {type: string}
+        state: {$ref: '#/components/schemas/GatewayConnectionState'}
+        lastSeenAt: {type: string, format: date-time}
+        firmware: {type: string}
+        createdAt: {type: string, format: date-time}
+
+    GatewayConnectionState:
+      type: string
+      enum: [UNKNOWN, ONLINE, DEGRADED, OFFLINE]
+
+    GatewayRegistration:
+      type: object
+      required: [gateway, mqttPassword]
+      properties:
+        gateway: {$ref: '#/components/schemas/GatewayDto'}
+        mqttPassword:
+          type: string
+          format: password
+          description: MQTT password disclosed only upon registration
+
+    GatewayPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/GatewayDto'}
+        nextCursor: {type: string}
+
+    DeviceDto:
+      type: object
+      required: [id, gatewayId, externalId, deviceType, status, connectivity, capabilities, metadata, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        gatewayId: {type: string, format: uuid}
+        externalId: {type: string}
+        name: {type: string}
+        deviceType: {type: string}
+        status: {$ref: '#/components/schemas/DeviceLifecycleStatus'}
+        connectivity: {$ref: '#/components/schemas/DeviceConnectivity'}
+        capabilities:
+          type: array
+          items: {$ref: '#/components/schemas/DeviceCapabilityDto'}
+        metadata:
+          type: object
+          additionalProperties: true
+        lastSeenAt: {type: string, format: date-time}
+        approvedBy: {type: string, format: uuid}
+        approvedAt: {type: string, format: date-time}
+        createdAt: {type: string, format: date-time}
+
+    DeviceLifecycleStatus:
+      type: string
+      enum: [PENDING, ACTIVE, REJECTED, DISABLED]
+
+    DeviceConnectivity:
+      type: string
+      enum: [UNKNOWN, ONLINE, OFFLINE]
+
+    DeviceCapabilityDto:
+      type: object
+      required: [metric]
+      properties:
+        metric: {type: string}
+        unit: {type: string}
+
+    DevicePage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/DeviceDto'}
+        nextCursor: {type: string}
+
     MeasurementDto:
       type: object
       required: [deviceId, metric, value, ts]
       properties:
         deviceId:
           type: string
-          description: Gateway-side external device id (debug only, not the platform UUID)
+          format: uuid
         metric:
           type: string
         value:
           type: number
+          format: double
         ts:
           type: string
           format: date-time
+
+    TelemetryHistoryDto:
+      type: object
+      examples:
+        - resolution: raw
+          points: [{ts: '2026-12-16T09:00:00Z', value: 35.5}]
+      required: [resolution, points]
+      properties:
+        resolution:
+          type: string
+          pattern: '^(raw|1m|1h)$'
+        points:
+          type: array
+          items:
+            $ref: '#/components/schemas/TelemetryPointDto'
+
+    TelemetryPointDto:
+      type: object
+      required: [ts, value]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        value:
+          type: number
+          format: double
+          description: The stored value for a raw point or average for an aggregated bucket
+        min:
+          type: number
+          format: double
+          description: Present for aggregated buckets
+        max:
+          type: number
+          format: double
+          description: Present for aggregated buckets
+        samples:
+          type: integer
+          format: int64
+          description: Present for aggregated buckets
+
+    AlertSeverityDto:
+      type: string
+      enum: [INFO, WARNING, CRITICAL]
+
+    AlertStatusDto:
+      type: string
+      enum: [OPEN, ACKNOWLEDGED, RESOLVED]
+
+    AlertSourceDto:
+      type: string
+      enum: [GATEWAY_IDS, SYSTEM, SERVER_RULE]
+
+    AlertDto:
+      type: object
+      required: [id, gatewayId, source, severity, code, message, details, status, occurrences, firstOccurredAt, lastOccurredAt, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        gatewayId: {type: string, format: uuid}
+        deviceId: {type: string, format: uuid}
+        source: {$ref: '#/components/schemas/AlertSourceDto'}
+        severity: {$ref: '#/components/schemas/AlertSeverityDto'}
+        code: {type: string}
+        message: {type: string}
+        details: {type: object, additionalProperties: true}
+        status: {$ref: '#/components/schemas/AlertStatusDto'}
+        occurrences: {type: integer}
+        firstOccurredAt: {type: string, format: date-time}
+        lastOccurredAt: {type: string, format: date-time}
+        createdAt: {type: string, format: date-time}
+        acknowledgedBy: {type: string, format: uuid}
+        acknowledgedAt: {type: string, format: date-time}
+        resolvedBy: {type: string, format: uuid}
+        resolvedAt: {type: string, format: date-time}
+
+    AlertPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/AlertDto'}
+        nextCursor: {type: string}
+
+    AlertHistoryDto:
+      type: object
+      description: At most one entry per lifecycle state. Repeated detections increase occurrences.
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/AlertTransitionDto'}
+
+    AlertTransitionDto:
+      type: object
+      required: [at, action, details]
+      properties:
+        at: {type: string, format: date-time}
+        actor: {type: string, format: uuid}
+        action: {type: string, enum: [RAISED, ACKNOWLEDGED, RESOLVED]}
+        details: {type: object, additionalProperties: true}
+
+    AlertSummaryDto:
+      type: object
+      examples:
+        - {open: 2, acknowledged: 1, resolved: 4, unresolved: 3, criticalUnresolved: 1, warningUnresolved: 2, infoUnresolved: 0}
+      required: [open, acknowledged, resolved, unresolved, criticalUnresolved, warningUnresolved, infoUnresolved]
+      properties:
+        open: {type: integer, format: int64}
+        acknowledged: {type: integer, format: int64}
+        resolved: {type: integer, format: int64}
+        unresolved: {type: integer, format: int64}
+        criticalUnresolved: {type: integer, format: int64}
+        warningUnresolved: {type: integer, format: int64}
+        infoUnresolved: {type: integer, format: int64}
 
     Problem:
       type: object
@@ -228,11 +924,13 @@ components:
         traceId:
           type: string
         errors:
-          type: object
-          additionalProperties:
-            type: array
-            items:
-              type: string
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: {type: string}
+              message: {type: string}
 
   responses:
     Problem:
